@@ -82,6 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="frozen init state (.npy, one flattened MuJoCo state, same layout as the task's init file) used instead of "
                         "the init file (eval only; LIBERO-PRO Pos+Task). The seed still seeds env.reset (fixture placement)")
     p.add_argument("--init-state-sha256", default=None, help="required sha256 of --init-state-file (refuse to run on mismatch)")
+    p.add_argument("--post-calibration-state-file", type=Path, default=None,
+                   help="saved MuJoCo state (.npy) applied right after free-space calibration (training frontier forks; works with fresh seeds)")
+    p.add_argument("--post-calibration-state-sha256", default=None,
+                   help="required sha256 of --post-calibration-state-file (refuse to run on mismatch)")
+    p.add_argument("--save-mark-states", action="store_true",
+                   help="save each /mark flattened simulator state (.npy) under <output-dir>/mark_states/ (host-only RL frontier snapshots)")
     p.add_argument("--instruction-source", choices=("auto", "filename", "bddl"), default="auto",
                    help="auto: the task name (original LIBERO, as in training) or the BDDL (:language) for pro/plus")
     p.add_argument("--instruction-text", default=None, help="override the instruction (e.g. a LIBERO-Para paraphrase)")
@@ -318,6 +324,26 @@ def build_libero_episode(args: argparse.Namespace, output_dir: Path, log: Callab
         fresh_init_states = load_fresh_init_states(fresh_init_path(fresh_dir, task.problem_folder, task.name),
                                                    expected_dim=official_dimension(init_states))
         log(f"fresh init states: {fresh_init_states.path} ({len(fresh_init_states)} states, sha256 {fresh_init_states.sha256[:12]})")
+    post_cal_file = getattr(args, "post_calibration_state_file", None)
+    post_cal_state = None
+    post_cal_sha = None
+    if post_cal_file is not None:
+        import hashlib
+        import numpy as np
+        if init_state_file is not None:
+            raise ValueError("--post-calibration-state-file and --init-state-file are exclusive")
+        raw = Path(post_cal_file).read_bytes()
+        post_cal_sha = hashlib.sha256(raw).hexdigest()
+        want = getattr(args, "post_calibration_state_sha256", None)
+        if want and want != post_cal_sha:
+            raise ValueError(f"{post_cal_file}: sha256 {post_cal_sha} != expected {want}")
+        post_cal_state = np.load(post_cal_file, allow_pickle=False).astype(np.float64).reshape(-1)
+        if not np.isfinite(post_cal_state).all():
+            raise ValueError(f"{post_cal_file}: non-finite values in saved simulator state")
+        dim = official_dimension(init_states)
+        if post_cal_state.shape[0] != dim:
+            raise ValueError(f"{post_cal_file}: state dimension {post_cal_state.shape[0]} != task init file {dim}")
+        log(f"post-calibration frontier state {post_cal_file} sha256 {post_cal_sha[:12]}")
     env = OffScreenRenderEnv(
         bddl_file_name=str(bddl),
         controller=args.controller,
@@ -383,6 +409,7 @@ def build_libero_episode(args: argparse.Namespace, output_dir: Path, log: Callab
         experience_snapshot=ExperienceSnapshot.cold(experience_key),
         completion_gate=bool(args.completion_gate),
         completion_goals=goal_state if args.completion_gate else None,
+        post_calibration_state=post_cal_state,
         init_states=init_states,
         fresh_init_states=fresh_init_states,
         observation_dir=output_dir / "observations",
@@ -463,6 +490,8 @@ class EpisodeServerState:
         # start of every model turn, for per-turn (segment) scoring. Authenticated by a token that only server.json holds.
         self.driver_token = secrets.token_hex(16)
         self.marks_path = self.output_dir / "hidden_request_marks.jsonl"
+        self.mark_states_dir = self.output_dir / "mark_states"
+        self.save_mark_states = bool(getattr(args, "save_mark_states", False))
         self.request_marks: list[dict[str, Any]] = []
         self.live_marks = (self.output_dir / ".live_request_marks").is_file()      # RL early-stop monitor; absent = default behaviour
         # Host-only interface audit (training-side): every /call attempt, including early returns, with the structured
@@ -534,6 +563,33 @@ class EpisodeServerState:
     def mark(self, request_index: int) -> dict[str, Any]:
         return self.worker.submit(self._mark_impl, request_index).result()
 
+    def _save_mark_state(self, request_index: int) -> None:
+        if not self.save_mark_states or self.env is None:
+            return
+        try:
+            import numpy as np
+            vec = None
+            if hasattr(self.env, "get_sim_state") and callable(self.env.get_sim_state):
+                vec = self.env.get_sim_state()
+            else:
+                sim = getattr(self.env, "sim", None) or getattr(getattr(self.env, "env", None), "sim", None)
+                if sim is not None and hasattr(sim, "get_state"):
+                    st = sim.get_state()
+                    vec = st.flatten() if hasattr(st, "flatten") else st
+            if vec is None:
+                return
+            arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+            if arr.size == 0 or not np.isfinite(arr).all():
+                return
+            self.mark_states_dir.mkdir(parents=True, exist_ok=True)
+            dst = self.mark_states_dir / f"req_{int(request_index)}.npy"
+            tmp = self.mark_states_dir / f".req_{int(request_index)}.tmp"
+            with tmp.open("wb") as stream:
+                np.save(stream, arr, allow_pickle=False)
+            os.replace(tmp, dst)
+        except Exception:  # hidden bookkeeping must never fail the episode
+            pass
+
     def _mark_impl(self, request_index: int) -> dict[str, Any]:
         with self.lock:
             if self.env is None or self.finished:
@@ -549,6 +605,7 @@ class EpisodeServerState:
                 row.update(sample, schema_version="hidden-request-mark/v1", state_schema=sample.get("schema_version"))
             except Exception as exc:  # hidden bookkeeping must never fail the episode
                 row["error"] = f"{type(exc).__name__}: {exc}"
+            self._save_mark_state(int(request_index))
             self.request_marks.append(row)
             if self.live_marks:
                 # RL early-stop monitor (host side only): append the mark as it is taken. The flag file

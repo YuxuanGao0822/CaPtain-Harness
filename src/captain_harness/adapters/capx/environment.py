@@ -66,10 +66,12 @@ class CapXLiberoEnvironmentAdapter:
         coding_control: bool = False,
         completion_goals: Sequence[object] | None = None,
         completion_gate: bool = False,
+        post_calibration_state: Any | None = None,
     ) -> None:
         from .completion_gate import goals_from_bddl
         self._completion_goals = goals_from_bddl(completion_goals) if completion_goals else []
         self._completion_gate_enabled = bool(completion_gate)
+        self._post_calibration_state = post_calibration_state
         self._reset_gate_state()
         self.__env = env
         self.__final_predicate = final_predicate
@@ -143,6 +145,11 @@ class CapXLiberoEnvironmentAdapter:
             Path(self._observation_dir).parent.mkdir(parents=True, exist_ok=True)
             (Path(self._observation_dir).parent / 'force_calibration.json').write_text(
                 json.dumps(self._contact_calibration_receipt, indent=2))
+        if self._post_calibration_state is not None:
+            # Restore a saved mid-task simulator state AFTER free-space calibration so home joints and
+            # force calibration remain free-space clean while the rendered initial frames show the fork state.
+            restored_obs = self.__env.set_init_state(self._post_calibration_state)
+            self._robot.sync_external_state(restored_obs)
         episode_id = f"libero-{self._api_level.value.lower()}-{seed}-{uuid.uuid4().hex}"
         self._registry = EpisodeArtifactRegistry(
             episode_id, ttl_s=self._artifact_ttl_s,

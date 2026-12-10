@@ -403,6 +403,18 @@ class LiberoActionBackend(ContactMotionMixin):
             lazy.materialize(self._observation)
         return self._observation
 
+    def sync_external_state(self, observation: Mapping[str, Any]) -> None:
+        """Synchronize cached observation and gripper state after an external simulator state restore."""
+        self._observation = observation
+        self._gripper_open_fraction = self._read_gripper_fraction()
+        self._gripper_command_fraction = self._gripper_open_fraction
+        lazy = getattr(self, "_lazy_cameras", None)
+        if lazy is not None:
+            lazy.snap = None
+            if callable(getattr(lazy, "_snapshot", None)) and callable(getattr(lazy, "materialize", None)):
+                lazy._snapshot()
+                lazy.materialize(self._observation)
+
     @property
     def simulation_steps(self) -> int:
         return self._sim_steps
